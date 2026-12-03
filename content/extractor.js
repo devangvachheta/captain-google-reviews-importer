@@ -202,6 +202,13 @@
         });
 
         try {
+            if (
+                /\/maps\/search\b/i.test(window.location.href) &&
+                !document.querySelector('h1.DUwDvf')
+            ) {
+                throw new Error('You are on a Google Maps search list. Open a specific business page first.');
+            }
+
             updateBadge('Captain Reviews: Preparing…');
             let meta = collectBusinessMeta();
 

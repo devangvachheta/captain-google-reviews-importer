@@ -5,14 +5,13 @@
   "description": "Auto-scroll Google Maps reviews and extract them as JSON for Captain Social Review.",
   "permissions": [
     "activeTab",
-    "scripting",
-    "tabs"
+    "scripting"
   ],
   "host_permissions": [
     "https://www.google.com/*",
-    "https://maps.google.com/*",
-    "http://localhost/*",
-    "http://127.0.0.1/*",
+    "https://maps.google.com/*"
+  ],
+  "optional_host_permissions": [
     "https://*/*",
     "http://*/*"
   ],

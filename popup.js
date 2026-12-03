@@ -19,13 +19,36 @@
   const btnCopy = document.getElementById('btn-copy');
   const btnDownload = document.getElementById('btn-download');
   const sendFeedback = document.getElementById('send-feedback');
+  const placeWarning = document.getElementById('place-warning');
 
   let activeTabId = null;
   let pollTimer = null;
   let currentResult = null;
+  let canExtractOnCurrentPage = true;
 
   function isMapsUrl(url = '') {
     return /^https:\/\/(?:www\.|maps\.)?google\.[a-z.]+\/maps/i.test(url);
+  }
+
+  function isSearchListUrl(url = '') {
+    return /^https:\/\/(?:www\.|maps\.)?google\.[a-z.]+\/maps\/search\b/i.test(url);
+  }
+
+  function isBusinessPageUrl(url = '') {
+    return (
+      /^https:\/\/(?:www\.|maps\.)?google\.[a-z.]+\/maps\/place\b/i.test(url) ||
+      /[?&]cid=\d+/i.test(url)
+    );
+  }
+
+  function showPlaceWarning(msg) {
+    if (!msg) {
+      placeWarning.classList.add('hidden');
+      placeWarning.textContent = '';
+      return;
+    }
+    placeWarning.textContent = msg;
+    placeWarning.classList.remove('hidden');
   }
 
   function showError(msg) {
@@ -92,7 +115,7 @@
       const pct = Math.min(100, Math.round(((state.count || 0) / (state.target || 100)) * 100));
       progressFill.style.width = `${Math.max(8, pct)}%`;
     } else {
-      btnStart.disabled = false;
+      btnStart.disabled = !canExtractOnCurrentPage;
       btnStop.classList.add('hidden');
       if (state.done) {
         progressBox.classList.remove('hidden');
@@ -141,6 +164,16 @@
     }, 450);
   }
 
+  async function checkBusinessPanelPresent() {
+    const [{ result }] = await chrome.scripting.executeScript({
+      target: { tabId: activeTabId },
+      func: () => Boolean(
+        document.querySelector('h1.DUwDvf, button[role="tab"][aria-label^="Reviews"], div.jftiEf[data-review-id]')
+      )
+    });
+    return Boolean(result);
+  }
+
   async function init() {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab || !isMapsUrl(tab.url)) {
@@ -153,6 +186,25 @@
 
     try {
       await ensureInjected();
+      const hasBusinessPanel = await checkBusinessPanelPresent();
+      if (isSearchListUrl(tab.url)) {
+        showPlaceWarning(
+          'You are on a Google Maps search list. Open a specific business page before extracting reviews.'
+        );
+        canExtractOnCurrentPage = hasBusinessPanel;
+        btnStart.disabled = !canExtractOnCurrentPage;
+      } else if (!isBusinessPageUrl(tab.url)) {
+        showPlaceWarning(
+          'Open a specific Google Maps business page (not the home map or search list) to extract reviews.'
+        );
+        canExtractOnCurrentPage = hasBusinessPanel;
+        btnStart.disabled = !canExtractOnCurrentPage;
+      } else {
+        showPlaceWarning('');
+        canExtractOnCurrentPage = true;
+        btnStart.disabled = false;
+      }
+
       const state = await readRemoteState();
       if (state && (state.running || state.done)) {
         applyState(state);
@@ -230,53 +282,63 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
 
+  function findWordPressTab(tabs) {
+    return (
+      tabs.find((t) => t.active && t.url && t.url.includes('page=captain-social-review')) ||
+      tabs.find((t) => t.url && t.url.includes('page=captain-social-review'))
+    );
+  }
+
   btnSendWp.addEventListener('click', async () => {
     if (!currentResult) return;
     try {
-      const tabs = await chrome.tabs.query({});
-      const wpTab = tabs.find((t) => t.url && t.url.includes('page=captain-social-review'));
+      let tabs = await chrome.tabs.query({});
+      let wpTab = findWordPressTab(tabs);
+
+      // Without the broad "tabs" permission, non-Google tab URLs are hidden until
+      // optional_host_permissions are granted by the user.
+      if (!wpTab && tabs.some((t) => !t.url)) {
+        const hasOptionalAccess = await chrome.permissions.contains({
+          origins: ['https://*/*', 'http://*/*']
+        });
+        if (!hasOptionalAccess) {
+          const granted = await chrome.permissions.request({
+            origins: ['https://*/*', 'http://*/*']
+          });
+          if (!granted) {
+            showFeedback(
+              'Permission is needed to access your WordPress tab. You can still use Copy JSON below.',
+              true
+            );
+            return;
+          }
+          tabs = await chrome.tabs.query({});
+          wpTab = findWordPressTab(tabs);
+        }
+      }
+
       if (!wpTab) {
-        showFeedback('No Captain Social Review tab found. Copy JSON and paste it in your WordPress tab.', true);
+        showFeedback('Open your WordPress dashboard first.', true);
         return;
       }
 
-      const payloadJson = JSON.stringify(currentResult);
-      await chrome.scripting.executeScript({
+      const [{ result: importStatus }] = await chrome.scripting.executeScript({
         target: { tabId: wpTab.id },
-        func: (jsonStr) => {
-          // Ensure Link Scraper card is selected if visible
-          const cards = Array.from(document.querySelectorAll('.captsrw-google-mode-card'));
-          const scraperCard = cards.find((c) => c.textContent.includes('Link Scraper'));
-          if (scraperCard && !scraperCard.classList.contains('captsrw-google-mode-card--active')) {
-            scraperCard.click();
+        world: 'MAIN',
+        func: (json) => {
+          if (!window.captsrw_data || !window.captsrw_data.captsrwpro_active) {
+            return { ok: false, reason: 'pro_required' };
           }
-
-          setTimeout(() => {
-            const switchBtn = document.querySelector('.captsrw-scraper-switch-link');
-            if (switchBtn && !document.getElementById('captsrw-scraper-paste-input')) {
-              switchBtn.click();
-            }
-
-            setTimeout(() => {
-              const textarea = document.getElementById('captsrw-scraper-paste-input');
-              if (!textarea) return;
-              const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
-              setter.call(textarea, jsonStr);
-              textarea.dispatchEvent(new Event('input', { bubbles: true }));
-              textarea.dispatchEvent(new Event('change', { bubbles: true }));
-              textarea.scrollIntoView({ behavior: 'smooth', block: 'center' });
-
-              setTimeout(() => {
-                const importBtn = document.querySelector('.captsrw-scraper-submit-btn');
-                if (importBtn && !importBtn.disabled) {
-                  importBtn.click();
-                }
-              }, 180);
-            }, 120);
-          }, 100);
+          window.dispatchEvent(new CustomEvent('captsrw-import-reviews', { detail: { json } }));
+          return { ok: true };
         },
-        args: [payloadJson]
+        args: [JSON.stringify(currentResult)]
       });
+
+      if (importStatus && !importStatus.ok && importStatus.reason === 'pro_required') {
+        showFeedback('Google Maps import needs Captain Social Review Pro.', true);
+        return;
+      }
 
       await chrome.tabs.update(wpTab.id, { active: true });
       if (wpTab.windowId) {
@@ -284,7 +346,7 @@
       }
       window.close();
     } catch (err) {
-      showFeedback('Could not auto-fill WordPress tab: ' + err.message, true);
+      showFeedback('Could not send reviews to your WordPress tab: ' + err.message, true);
     }
   });
 
